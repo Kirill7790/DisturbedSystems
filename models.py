@@ -1,267 +1,194 @@
-import sharding
+import os
+import uuid
+from datetime import datetime
+from pymongo import MongoClient
 from errors import ApiError
+from decimal import Decimal
 
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:admin@mongodb:27017/travel_db?authSource=admin")
+client = MongoClient(MONGO_URI)
+db = client.get_database("travel_db")
+plans_coll = db["plans"]
 
-PLAN_FIELDS = ("title", "description", "start_date", "end_date",
-               "budget", "currency", "is_public")
+def init_indexes():
+    plans_coll.create_index([("updated_at", -1)])
+
+    plans_coll.create_index([("locations._id", 1)])
+
+    plans_coll.create_index([("is_public", 1), ("updated_at", -1)])
+
+init_indexes()
+
 
 def list_plans(limit: int, offset: int, is_public: bool | None = None):
-    all_rows = []
-    total = 0
-
-    where, params = "", []
+    query = {}
     if is_public is not None:
-        where = "WHERE is_public = %s"
-        params.append(is_public)
+        query["is_public"] = is_public
 
-    for shard_key in sharding.SHARD_MAP:
-        try:
-            with sharding.get_cursor_for_shard(shard_key) as cur:
-                cur.execute(
-                    f"""SELECT id, title, description, start_date, end_date,
-                               budget, currency, is_public, version,
-                               created_at, updated_at,
-                               COUNT(*) OVER() AS total_count
-                        FROM travel_plans {where}
-                        ORDER BY updated_at DESC""",
-                    params,
-                )
-                rows = cur.fetchall()
-                if rows:
-                    total += rows[0]["total_count"]
-                    for r in rows:
-                        r.pop("total_count", None)
-                    all_rows.extend(rows)
-        except Exception:
-            continue
+    total = plans_coll.count_documents(query)
+    cursor = plans_coll.find(query).sort("updated_at", -1).skip(offset).limit(limit)
 
-    all_rows.sort(key=lambda x: x["updated_at"], reverse=True)
-    paginated = all_rows[offset : offset + limit]
-    return paginated, total
+    rows = list(cursor)
+    for r in rows:
+        r["id"] = str(r.pop("_id"))
+    return rows, total
+
 
 def get_plan(plan_id: str, with_locations: bool = True):
-    with sharding.get_cursor_for(plan_id) as cur:
-        cur.execute("SELECT * FROM travel_plans WHERE id = %s", (plan_id,))
-        plan = cur.fetchone()
-        if not plan:
-            return None
-        if with_locations:
-            cur.execute(
-                """SELECT * FROM locations
-                   WHERE travel_plan_id = %s
-                   ORDER BY visit_order ASC""",
-                (plan_id,),
-            )
-            plan["locations"] = cur.fetchall()
-        return plan
+    projection = None if with_locations else {"locations": 0}
+    doc = plans_coll.find_one({"_id": plan_id}, projection)
+    if not doc:
+        return None
+    doc["id"] = str(doc.pop("_id"))
+    return doc
+
 
 def create_plan(data: dict) -> dict:
-    plan_id = sharding.new_plan_id()          # ← генеруємо ID в Python
-    shard_key = sharding.shard_for_id(plan_id)  # ← визначаємо шард
+    plan_id = str(uuid.uuid4())
+    now = datetime.utcnow()
 
-    with sharding.get_cursor_for_shard(shard_key, commit=True) as cur:
-        cur.execute(
-            """INSERT INTO travel_plans
-               (id, title, description, start_date, end_date,
-                budget, currency, is_public, version)
-               VALUES (%(id)s, %(title)s, %(description)s, %(start_date)s, %(end_date)s,
-                       %(budget)s, %(currency)s, %(is_public)s, 1)
-               RETURNING *""",
-            {**data, "id": plan_id},
-        )
-        return cur.fetchone()
+    doc = {
+        "_id": plan_id,
+        "title": data["title"],
+        "description": data.get("description"),
+        "start_date": data.get("start_date"),
+        "end_date": data.get("end_date"),
+        "budget": data.get("budget"),
+        "currency": data.get("currency", "USD"),
+        "is_public": data.get("is_public", False),
+        "version": 1,
+        "locations": [],
+        "created_at": now,
+        "updated_at": now
+    }
+
+    plans_coll.insert_one(doc)
+    doc["id"] = str(doc.pop("_id"))
+    return doc
+
 
 def update_plan(plan_id: str, data: dict, expected_version: int) -> dict:
-    update_fields = {k: v for k, v in data.items()
-                     if k in PLAN_FIELDS and v is not None}
-    if not update_fields:
-        raise ApiError("Nothing to update", 400)
+    update_fields = {}
+    for k, v in data.items():
+        if v is not None and k != "version":
+            if hasattr(v, 'isoformat'):
+                update_fields[k] = v.isoformat()
+            elif isinstance(v, Decimal):
+                update_fields[k] = float(v)
+            else:
+                update_fields[k] = v
 
-    set_clause = ", ".join(f"{k} = %({k})s" for k in update_fields)
-    params = {**update_fields, "id": plan_id, "ver": expected_version}
+    update_fields["updated_at"] = datetime.utcnow()
 
-    with sharding.get_cursor_for(plan_id, commit=True) as cur:
-        cur.execute(
-            f"""UPDATE travel_plans
-                SET {set_clause},
-                    version = version + 1,
-                    updated_at = NOW()
-                WHERE id = %(id)s AND version = %(ver)s
-                RETURNING *""",
-            params,
-        )
-        row = cur.fetchone()
-        if row:
-            return row
+    result = plans_coll.update_one(
+        {"_id": plan_id, "version": expected_version},
+        {"$set": update_fields, "$inc": {"version": 1}}
+    )
+
+    if result.matched_count == 0:
+        existing = plans_coll.find_one({"_id": plan_id}, {"version": 1})
+        if not existing:
+            raise ApiError("Travel plan not found", 404)
+        raise ApiError("Version conflict", 409, details={"expected": expected_version, "actual": existing["version"]})
+
+    return get_plan(plan_id)
+
 
 def delete_plan(plan_id: str) -> None:
-    with sharding.get_cursor_for(plan_id, commit=True) as cur:
-        cur.execute("DELETE FROM travel_plans WHERE id = %s RETURNING id", (plan_id,))
-        if not cur.fetchone():
-            raise ApiError("Travel plan not found", 404)
+    result = plans_coll.delete_one({"_id": plan_id})
+    if result.deleted_count == 0:
+        raise ApiError("Travel plan not found", 404)
 
-
-LOCATION_FIELDS = ("name", "address", "latitude", "longitude",
-                   "visit_order", "arrival_date", "departure_date",
-                   "budget", "notes")
 
 
 def add_location(plan_id: str, data: dict, expected_version: int) -> dict:
-    with sharding.get_cursor_for(plan_id, commit=True) as cur:
-        cur.execute(
-            "SELECT version FROM travel_plans WHERE id = %s FOR UPDATE",
-            (plan_id,),
-        )
-        plan = cur.fetchone()
-        if not plan:
-            raise ApiError("Travel plan not found", 404)
+    plan = plans_coll.find_one({"_id": plan_id}, {"version": 1, "locations": 1})
+    if not plan:
+        raise ApiError("Travel plan not found", 404)
 
-        if plan["version"] != expected_version:
-            raise ApiError(
-                "Version conflict", 409,
-                details={"expected": expected_version, "actual": plan["version"]},
-            )
+    if plan["version"] != expected_version:
+        raise ApiError("Version conflict", 409, details={"expected": expected_version, "actual": plan["version"]})
 
-        location_id = sharding.new_location_id_for_plan(plan_id)
+    locations = plan.get("locations", [])
+    next_order = max([loc.get("visit_order", 0) for loc in locations], default=0) + 1
 
-        cols = ["id", "travel_plan_id"] + [
-            f for f in LOCATION_FIELDS if f in data and data[f] is not None
-        ]
-        vals = [location_id, plan_id] + [
-            data[f] for f in LOCATION_FIELDS if f in data and data[f] is not None
-        ]
-        placeholders = ", ".join(["%s"] * len(cols))
+    loc_id = str(uuid.uuid4())
 
-        try:
-            cur.execute(
-                f"""INSERT INTO locations ({', '.join(cols)})
-                    VALUES ({placeholders})
-                    RETURNING *""",
-                vals,
-            )
-            location = cur.fetchone()
-        except Exception as e:
-            if "unique_plan_order" in str(e):
-                raise ApiError("visit_order already taken in this plan", 409)
-            raise
+    clean_data = {}
+    for k, v in data.items():
+        if v is not None:
+            if hasattr(v, 'isoformat'):
+                clean_data[k] = v.isoformat()
+            elif isinstance(v, Decimal):
+                clean_data[k] = float(v)
+            else:
+                clean_data[k] = v
 
-        cur.execute(
-            """UPDATE travel_plans
-               SET version = version + 1, updated_at = NOW()
-               WHERE id = %s
-               RETURNING version""",
-            (plan_id,),
-        )
-        new_plan = cur.fetchone()
-        location["plan_version"] = new_plan["version"]
+    new_location = {
+        "_id": loc_id,
+        **clean_data,
+        "visit_order": next_order,
+        "created_at": datetime.utcnow()
+    }
 
-        return location
+    plans_coll.update_one(
+        {"_id": plan_id, "version": expected_version},
+        {"$push": {"locations": new_location}, "$inc": {"version": 1}, "$set": {"updated_at": datetime.utcnow()}}
+    )
 
-def get_location(plan_id: str, location_id: str) -> dict | None:
-    with sharding.get_cursor_for(plan_id) as cur:
-        cur.execute("SELECT * FROM locations WHERE id = %s", (location_id,))
-        return cur.fetchone()
+    new_location["id"] = str(new_location.pop("_id"))
+    new_location["plan_version"] = expected_version + 1
+    return new_location
 
 
 def update_location(location_id: str, data: dict, expected_version: int) -> dict:
-    with sharding.get_cursor_for(location_id, commit=True) as cur:
-        cur.execute(
-            """SELECT l.travel_plan_id, tp.version AS plan_version
-               FROM locations l
-               JOIN travel_plans tp ON tp.id = l.travel_plan_id
-               WHERE l.id = %s
-               FOR UPDATE OF tp""",
-            (location_id,),
-        )
-        row = cur.fetchone()
+    plan = plans_coll.find_one({"locations._id": location_id}, {"_id": 1, "version": 1})
+    if not plan:
+        raise ApiError("Location not found", 404)
 
-        if not row:
-            raise ApiError("Location not found", 404)
+    if plan["version"] != expected_version:
+        raise ApiError("Version conflict", 409, details={"expected": expected_version, "actual": plan["version"]})
 
-        plan_id = row["travel_plan_id"]
+    update_fields = {}
+    for k, v in data.items():
+        if v is not None:
+            if hasattr(v, 'isoformat'):
+                update_fields[f"locations.$.{k}"] = v.isoformat()
+            elif isinstance(v, Decimal):
+                update_fields[f"locations.$.{k}"] = float(v)
+            else:
+                update_fields[f"locations.$.{k}"] = v
 
-        if row["plan_version"] != expected_version:
-            raise ApiError(
-                "Version conflict", 409,
-                details={"expected": expected_version, "actual": row["plan_version"]},
-            )
+    plans_coll.update_one(
+        {"_id": plan["_id"], "version": expected_version, "locations._id": location_id},
+        {"$set": update_fields, "$inc": {"version": 1}}
+    )
 
-        fields = {k: v for k, v in data.items()
-                  if k in LOCATION_FIELDS and v is not None}
-        if not fields:
-            raise ApiError("Nothing to update", 400)
-
-        set_clause = ", ".join(f"{k} = %({k})s" for k in fields)
-        params = {**fields, "id": location_id, "plan_id": plan_id}
-
-        try:
-            cur.execute(
-                f"""WITH updated AS (
-                        UPDATE locations SET {set_clause}
-                        WHERE id = %(id)s
-                        RETURNING *
-                    ),
-                    bumped AS (
-                        UPDATE travel_plans
-                        SET version = version + 1, updated_at = NOW()
-                        WHERE id = %(plan_id)s
-                        RETURNING version
-                    )
-                    SELECT u.*, b.version AS plan_version
-                    FROM updated u, bumped b""",
-                params,
-            )
-            return cur.fetchone()
-        except Exception as e:
-            if "unique_plan_order" in str(e):
-                raise ApiError("visit_order already taken in this plan", 409)
-            raise
+    updated_plan = plans_coll.find_one({"_id": plan["_id"]})
+    for loc in updated_plan["locations"]:
+        if loc["_id"] == location_id:
+            loc["id"] = str(loc.pop("_id"))
+            loc["plan_version"] = updated_plan["version"]
+            return loc
 
 
 def delete_location(location_id: str, expected_version: int) -> None:
-    with sharding.get_cursor_for(location_id, commit=True) as cur:
-        cur.execute(
-            """SELECT l.travel_plan_id, tp.version AS plan_version
-               FROM locations l
-               JOIN travel_plans tp ON tp.id = l.travel_plan_id
-               WHERE l.id = %s
-               FOR UPDATE OF tp""",
-            (location_id,),
-        )
-        row = cur.fetchone()
+    plan = plans_coll.find_one({"locations._id": location_id}, {"_id": 1, "version": 1})
+    if not plan:
+        raise ApiError("Location not found", 404)
 
-        if not row:
-            raise ApiError("Location not found", 404)
+    if plan["version"] != expected_version:
+        raise ApiError("Version conflict", 409, details={"expected": expected_version, "actual": plan["version"]})
 
-        if row["plan_version"] != expected_version:
-            raise ApiError(
-                "Version conflict", 409,
-                details={"expected": expected_version, "actual": row["plan_version"]},
-            )
+    plans_coll.update_one(
+        {"_id": plan["_id"], "version": expected_version},
+        {"$pull": {"locations": {"_id": location_id}}, "$inc": {"version": 1}}
+    )
 
-        cur.execute(
-            """WITH deleted AS (
-                   DELETE FROM locations WHERE id = %s RETURNING id
-               )
-               UPDATE travel_plans
-               SET version = version + 1, updated_at = NOW()
-               WHERE id = %s""",
-            (location_id, row["travel_plan_id"]),
-        )
 
 def plan_exists(plan_id: str) -> bool:
-    try:
-        with sharding.get_cursor_for(plan_id) as cur:
-            cur.execute("SELECT 1 FROM travel_plans WHERE id = %s", (plan_id,))
-            return cur.fetchone() is not None
-    except Exception:
-        return False
+    return plans_coll.count_documents({"_id": plan_id}, limit=1) > 0
 
 
 def location_exists(location_id: str) -> bool:
-    try:
-        with sharding.get_cursor_for(location_id) as cur:
-            cur.execute("SELECT 1 FROM locations WHERE id = %s", (location_id,))
-            return cur.fetchone() is not None
-    except Exception:
-        return False
+    return plans_coll.count_documents({"locations._id": location_id}, limit=1) > 0

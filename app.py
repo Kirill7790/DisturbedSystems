@@ -2,10 +2,9 @@ from flask import Flask, jsonify
 from config import Config
 from errors import register_error_handlers
 from routes import register_routes
-import sharding
 from datetime import date, datetime
 from flask.json.provider import DefaultJSONProvider
-import json
+from models import client
 
 class CustomJSONProvider(DefaultJSONProvider):
     def default(self, obj):
@@ -15,12 +14,10 @@ class CustomJSONProvider(DefaultJSONProvider):
             return obj.isoformat()
         return super().default(obj)
 
-
-
 def create_app():
     app = Flask(__name__)
-    app.config.from_object(Config)
     app.json = CustomJSONProvider(app)
+    app.config.from_object(Config)
     app.json.sort_keys = False
     app.json.ensure_ascii = False
 
@@ -30,8 +27,7 @@ def create_app():
     @app.get("/api/health")
     def health():
         try:
-            with sharding.get_cursor_for_shard("0") as cur:
-                cur.execute("SELECT 1")
+            client.admin.command('ping')
             return jsonify({"status": "ok"}), 200
         except Exception as e:
             print(f"Health check failed: {e}")
