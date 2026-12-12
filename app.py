@@ -1,4 +1,4 @@
-from flask import Flask, jsonify
+from flask import Flask, jsonify, render_template
 from config import Config
 from errors import register_error_handlers
 from routes import register_routes
@@ -24,6 +24,10 @@ def create_app():
     register_routes(app)
     register_error_handlers(app)
 
+    @app.get("/")
+    def index():
+        return render_template("index.html")
+
     @app.get("/api/health")
     def health():
         try:
@@ -37,8 +41,16 @@ def create_app():
     def add_security_headers(resp):
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
-        resp.headers["Content-Security-Policy"] = "default-src 'none'"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'"
+        )
         return resp
+
 
     return app
 

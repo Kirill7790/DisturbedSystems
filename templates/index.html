@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Travel Planner</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Travel Planner</h1>
+    <button id="btn-new" class="btn btn-primary">+ Новий план</button>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <h2>Плани</h2>
+      <div id="plan-list" class="plan-list"><p class="hint">Завантаження…</p></div>
+    </aside>
+
+    <section class="content">
+      <div id="empty-state" class="empty">
+        <p>Оберіть план зліва або створіть новий.</p>
+      </div>
+
+      <article id="plan-detail" class="card hidden">
+        <div class="card-head">
+          <h2 id="plan-title"></h2>
+          <div class="actions">
+            <button id="btn-edit" class="btn">Редагувати</button>
+            <button id="btn-delete" class="btn btn-danger">Видалити</button>
+          </div>
+        </div>
+        <dl class="meta">
+          <dt>Опис</dt><dd id="plan-desc"></dd>
+          <dt>Дати</dt><dd id="plan-dates"></dd>
+          <dt>Бюджет</dt><dd id="plan-budget"></dd>
+          <dt>Публічний</dt><dd id="plan-public"></dd>
+          <dt>Версія</dt><dd id="plan-version"></dd>
+        </dl>
+
+        <div class="locations-head">
+          <h3>Локації</h3>
+          <button id="btn-add-loc" class="btn btn-primary">+ Локація</button>
+        </div>
+        <ul id="location-list" class="location-list"></ul>
+      </article>
+    </section>
+  </main>
+
+  <div id="modal-plan" class="modal hidden">
+    <div class="modal-box">
+      <h3 id="modal-plan-title">Новий план</h3>
+      <form id="form-plan">
+        <label>Назва <input name="title" required maxlength="200"></label>
+        <label>Опис <textarea name="description" rows="2"></textarea></label>
+        <div class="row">
+          <label>Початок <input type="date" name="start_date"></label>
+          <label>Кінець <input type="date" name="end_date"></label>
+        </div>
+        <div class="row">
+          <label>Бюджет <input type="number" step="0.01" min="0" name="budget"></label>
+          <label>Валюта <input name="currency" maxlength="3" value="USD"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="is_public"> Публічний</label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-close>Скасувати</button>
+          <button type="submit" class="btn btn-primary">Зберегти</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-loc" class="modal hidden">
+    <div class="modal-box">
+      <h3 id="modal-loc-title">Нова локація</h3>
+      <form id="form-loc">
+        <label>Назва <input name="name" required maxlength="200"></label>
+        <label>Адреса <input name="address"></label>
+        <div class="row">
+          <label>Широта <input type="number" step="any" name="latitude"></label>
+          <label>Довгота <input type="number" step="any" name="longitude"></label>
+        </div>
+        <div class="row">
+          <label>Прибуття <input type="datetime-local" name="arrival_date"></label>
+          <label>Від'їзд <input type="datetime-local" name="departure_date"></label>
+        </div>
+        <label>Бюджет <input type="number" step="0.01" min="0" name="budget"></label>
+        <label>Нотатки <textarea name="notes" rows="2"></textarea></label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-close>Скасувати</button>
+          <button type="submit" class="btn btn-primary">Зберегти</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
